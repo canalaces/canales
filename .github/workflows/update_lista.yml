@@ -48,6 +48,19 @@ jobs:
           echo "✅ IPNS resuelto."
           echo "📦 Registro recibido:"
           ls -lh ipns-record.bin
+          echo ""
+          echo "🔎 Diagnóstico del registro recibido:"
+          file ipns-record.bin
+          echo "--- Contenido hexadecimal ---"
+          xxd -g 1 ipns-record.bin
+          echo "--- Contenido legible ---"
+          strings ipns-record.bin
+          echo "-----------------------------"
+
+          if [ "$(wc -c < ipns-record.bin)" -lt 100 ]; then
+           echo "❌ Registro IPNS demasiado pequeño. Se interrumpe para evitar procesar una respuesta inválida."
+          exit 1
+          fi
 
       - name: Extraer CID del registro IPNS
         shell: bash
