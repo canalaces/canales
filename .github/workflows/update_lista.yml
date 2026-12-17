@@ -55,60 +55,12 @@ jobs:
 
           ipfs version
 
-      # ============================================================
-      # 2. Configurar y arrancar IPFS
-      # ============================================================
-
-      - name: Configurar y arrancar nodo IPFS
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          export IPFS_PATH="$RUNNER_TEMP/ipfs-repo"
-
-          ipfs init
-
-          # Nodo cliente con routing DHT y delegado.
-          ipfs config Routing.Type autoclient
-
-          ipfs config --json Routing.DelegatedRouters \
-            '["https://delegated-ipfs.dev"]'
-
-          echo "Configuración IPFS:"
-          ipfs config Routing.Type
-          ipfs config Routing.DelegatedRouters
-
-          echo "Arrancando daemon..."
-
-          nohup ipfs daemon \
-            > "$RUNNER_TEMP/ipfs-daemon.log" 2>&1 &
-
-          echo $! > "$RUNNER_TEMP/ipfs-daemon.pid"
-
-          READY=false
-
-          for attempt in $(seq 1 60); do
-            if ipfs id >/dev/null 2>&1; then
-              READY=true
-              break
-            fi
-            sleep 2
-          done
-
-          if [ "$READY" != "true" ]; then
-            echo "ERROR: Kubo no ha iniciado."
-            tail -n 150 "$RUNNER_TEMP/ipfs-daemon.log" || true
-            exit 1
-          fi
-
-          echo "Kubo está listo."
-          ipfs id
 
       # ============================================================
-      # 3. Resolver IPNS y descargar lista
+      # 2. Inicializar IPFS, resolver IPNS y descargar la lista
       # ============================================================
 
-      - name: Resolver IPNS y descargar lista M3U
+      - name: Descargar lista desde IPFS
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -120,54 +72,132 @@ jobs:
           OUTPUT="canales.m3u"
 
           echo "=========================================="
-          echo "RESOLVIENDO IPNS"
+          echo "INICIALIZANDO KUBO"
           echo "=========================================="
 
-          RESOLVED=""
+          ipfs init
 
-          for attempt in 1 2 3; do
-            echo "Intento $attempt de 3..."
+          ipfs config Routing.Type autoclient
 
-            if RESOLVED=$(timeout 240 ipfs name resolve \
-              --recursive \
-              --dht-timeout=3m \
-              "$IPNS_NAME" \
-              2>"$RUNNER_TEMP/ipns-resolve.err"); then
+          ipfs config --json Routing.DelegatedRouters \
+            '["https://delegated-ipfs.dev"]'
+
+          echo "Configuración:"
+          ipfs config Routing.Type
+          ipfs config Routing.DelegatedRouters
+
+          echo "=========================================="
+          echo "ARRANCANDO DAEMON"
+          echo "=========================================="
+
+          nohup ipfs daemon \
+            > "$RUNNER_TEMP/ipfs-daemon.log" 2>&1 &
+
+          DAEMON_PID=$!
+
+          echo "PID del daemon: $DAEMON_PID"
+
+          # Comprobar que la API responde realmente.
+          # No basta con que ipfs id devuelva código 0.
+
+          READY=false
+
+          for attempt in $(seq 1 90); do
+
+            if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+              echo "ERROR: El daemon ha terminado."
               break
             fi
 
-            cat "$RUNNER_TEMP/ipns-resolve.err" || true
-            RESOLVED=""
+            if curl --silent --show-error \
+              --max-time 3 \
+              --request POST \
+              http://127.0.0.1:5001/api/v0/id \
+              -o "$RUNNER_TEMP/ipfs-id.json" 2>/dev/null; then
 
-            if [ "$attempt" -lt 3 ]; then
-              sleep 10
+              if jq -e '
+                (.ID | type == "string") and
+                (.Addresses | type == "array") and
+                (.Protocols | type == "array")
+              ' "$RUNNER_TEMP/ipfs-id.json" >/dev/null 2>&1; then
+
+                READY=true
+                break
+              fi
             fi
+
+            sleep 2
           done
 
-          if [ -z "$RESOLVED" ]; then
-            echo "ERROR: No se pudo resolver el IPNS."
+          if [ "$READY" != "true" ]; then
+            echo "ERROR: El daemon no está preparado."
+            echo "Últimas líneas del registro:"
             tail -n 150 "$RUNNER_TEMP/ipfs-daemon.log" || true
             exit 1
           fi
 
-          if [[ "$RESOLVED" != /ipfs/* ]]; then
-            echo "ERROR: Ruta IPFS no válida: $RESOLVED"
+          echo "Kubo está preparado."
+          jq '{ID, Addresses, AgentVersion}' \
+            "$RUNNER_TEMP/ipfs-id.json"
+
+          # ========================================================
+          # Resolver IPNS
+          # ========================================================
+
+          echo "=========================================="
+          echo "RESOLVIENDO IPNS"
+          echo "=========================================="
+
+          RESOLVED=""
+          RESOLVE_OK=false
+
+          for attempt in 1 2 3 4 5; do
+
+            echo "Intento $attempt de 5..."
+
+            if RESOLVED=$(timeout 360 ipfs name resolve \
+              --recursive \
+              --dht-timeout=5m \
+              "$IPNS_NAME" \
+              2>"$RUNNER_TEMP/ipns-resolve.err"); then
+
+              if [[ "$RESOLVED" == /ipfs/* ]]; then
+                RESOLVE_OK=true
+                break
+              fi
+            fi
+
+            echo "No se pudo resolver IPNS:"
+            cat "$RUNNER_TEMP/ipns-resolve.err" || true
+
+            if [ "$attempt" -lt 5 ]; then
+              sleep 15
+            fi
+          done
+
+          if [ "$RESOLVE_OK" != "true" ]; then
+            echo "ERROR: No se pudo resolver el IPNS."
+            echo "Peers conectados:"
+            ipfs swarm peers | head -n 30 || true
+            echo "Registro del daemon:"
+            tail -n 200 "$RUNNER_TEMP/ipfs-daemon.log" || true
             exit 1
           fi
 
           echo "IPNS resuelto: $RESOLVED"
 
-          # --------------------------------------------------------
+          # ========================================================
           # Descargar archivo
-          # --------------------------------------------------------
+          # ========================================================
 
           echo "=========================================="
-          echo "DESCARGANDO LISTA"
+          echo "DESCARGANDO LISTA M3U"
           echo "=========================================="
 
           DOWNLOAD_OK=false
 
           for attempt in 1 2 3; do
+
             echo "Descarga: intento $attempt de 3..."
 
             rm -f "$OUTPUT"
@@ -181,7 +211,7 @@ jobs:
               fi
             fi
 
-            echo "La descarga no se ha completado."
+            echo "Descarga fallida."
 
             if [ "$attempt" -lt 3 ]; then
               sleep 10
@@ -190,26 +220,20 @@ jobs:
 
           if [ "$DOWNLOAD_OK" != "true" ]; then
             echo "ERROR: No se pudo descargar la lista."
-
-            echo "Peers conectados:"
-            ipfs swarm peers | head -n 30 || true
-
-            echo "Últimas líneas del daemon:"
-            tail -n 160 "$RUNNER_TEMP/ipfs-daemon.log" || true
-
+            tail -n 200 "$RUNNER_TEMP/ipfs-daemon.log" || true
             exit 1
           fi
 
-          # --------------------------------------------------------
-          # Validar archivo
-          # --------------------------------------------------------
+          # ========================================================
+          # Validar M3U
+          # ========================================================
+
+          sed -i 's/\r$//' "$OUTPUT"
 
           if [ ! -s "$OUTPUT" ]; then
             echo "ERROR: Archivo vacío."
             exit 1
           fi
-
-          sed -i 's/\r$//' "$OUTPUT"
 
           FIRST_LINE="$(head -n 1 "$OUTPUT")"
 
@@ -226,19 +250,15 @@ jobs:
             exit 1
           fi
 
-          FILE_SIZE=$(wc -c < "$OUTPUT")
-          LINE_COUNT=$(wc -l < "$OUTPUT")
-          SHA256=$(sha256sum "$OUTPUT" | awk '{print $1}')
-
           echo "=========================================="
-          echo "LISTA DESCARGADA Y VALIDADA"
+          echo "DESCARGA IPFS COMPLETADA"
           echo "=========================================="
           echo "CID: $RESOLVED"
           echo "Archivo: $OUTPUT"
-          echo "Tamaño: $FILE_SIZE bytes"
-          echo "Líneas: $LINE_COUNT"
+          echo "Tamaño: $(wc -c < "$OUTPUT") bytes"
+          echo "Líneas: $(wc -l < "$OUTPUT")"
           echo "Entradas EXTINF: $EXTINF_COUNT"
-          echo "SHA256: $SHA256"
+          echo "SHA256: $(sha256sum "$OUTPUT" | awk '{print $1}')"
           echo "=========================================="
 
       # ============================================================
