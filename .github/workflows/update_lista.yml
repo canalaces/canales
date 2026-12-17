@@ -36,7 +36,7 @@ jobs:
           KUBO_VERSION="0.43.2"
           ARCHIVE="kubo_v${KUBO_VERSION}_linux-amd64.tar.gz"
 
-          curl --fail --show-error --location \
+          curl --fail --silent --show-error --location \
             --retry 5 --retry-all-errors --retry-delay 5 \
             --connect-timeout 30 --max-time 300 \
             "https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${ARCHIVE}" \
@@ -44,8 +44,7 @@ jobs:
           tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP"
 
           export PATH="$RUNNER_TEMP/kubo:$PATH" IPFS_PATH="$RUNNER_TEMP/ipfs"
-          ipfs --version
-          ipfs init -q
+          ipfs init > /dev/null
           ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
           trap 'kill $! 2>/dev/null || true' EXIT
 
