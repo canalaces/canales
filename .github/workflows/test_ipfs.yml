@@ -24,7 +24,7 @@ jobs:
 
           KUBO_VERSION="0.43.2"
           ARCHIVE="kubo_v${KUBO_VERSION}_linux-amd64.tar.gz"
-          URL="https://dist.ipfs.tech/kubo/v${KUBO_VERSION}/${ARCHIVE}"
+          URL="https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${ARCHIVE}"
 
           echo "Descargando Kubo ${KUBO_VERSION}..."
           curl --fail --show-error --location \
