@@ -21,14 +21,14 @@ env:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       # ------------------------------------------------------------
-      # 1. Descargar la lista con Kubo (resuelve el IPNS directamente)
+      # 1. Resolver el IPNS con Kubo y descargar el contenido
       # ------------------------------------------------------------
-      - name: Descargar con Kubo
-        timeout-minutes: 6
+      - name: Descargar lista
+        timeout-minutes: 12
         run: |
           set -Eeuo pipefail
           mkdir -p src
@@ -53,9 +53,41 @@ jobs:
             sleep 1
           done
 
+          # Resolver IPNS → CID
           P=$(ipfs name resolve --nocache --timeout=90s "/ipns/$IPNS_NAME")
+          CID=${P#/ipfs/}
           echo "IPNS → $P"
-          ipfs cat --timeout=60s "$P/$FILE_NAME" > src/kubo.m3u
+
+          ok=false
+
+          # Primero, gateways por CID (rápido)
+          for gw in https://dweb.link https://w3s.link https://ipfs.io; do
+            if curl -fsSL --max-time 20 -o src/kubo.m3u "$gw/ipfs/$CID/$FILE_NAME" \
+               && head -n 1 src/kubo.m3u | grep -q '^#EXTM3U'; then
+              echo "Descargado desde $gw"
+              ok=true
+              break
+            fi
+            echo "$gw falló"
+          done
+
+          # Si no, Kubo directo (más lento)
+          if [ "$ok" != true ]; then
+            for attempt in 1 2; do
+              echo "Kubo cat, intento $attempt..."
+              if ipfs cat --timeout=240s "$P/$FILE_NAME" > src/kubo.m3u; then
+                ok=true
+                break
+              fi
+            done
+          fi
+
+          if [ "$ok" != true ]; then
+            echo "ERROR: no se pudo descargar el contenido."
+            tail -n 30 "$RUNNER_TEMP/daemon.log" || true
+            exit 1
+          fi
+
           echo "Descargado: $(wc -c < src/kubo.m3u) bytes"
 
       # ------------------------------------------------------------
