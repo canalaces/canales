@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: actualizar-lista-rentry
@@ -24,6 +24,10 @@ jobs:
     timeout-minutes: 20
 
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+
       # ------------------------------------------------------------
       # 1. Obtener el registro IPNS más reciente y descargar la lista
       # ------------------------------------------------------------
@@ -31,6 +35,8 @@ jobs:
         timeout-minutes: 12
         run: |
           set -Eeuo pipefail
+          exec > >(tee -a run.log) 2>&1
+          echo "=== Descargar lista ==="
           mkdir -p src rec
 
           KUBO_VERSION="0.43.2"
@@ -71,9 +77,20 @@ jobs:
             if [ ! -s "$file" ]; then echo "$label: sin registro"; return 0; fi
             json=$(ipfs name inspect --enc=json < "$file" 2>/dev/null) \
               || { echo "$label: registro ilegible"; return 0; }
-            val=$(jq -r '.Value // empty' <<< "$json")
-            seq=$(jq -r '.Sequence // 0' <<< "$json")
+
+            val=$(jq -r '[.. | .Value? | strings][0] // empty' <<< "$json")
+            seq=$(jq -r '[.. | .Sequence? | numbers][0] // 0' <<< "$json")
+
+            # Por si el valor viene en base64
+            if [ -n "$val" ] && [[ "$val" != /ipfs/* ]]; then
+              dec=$(printf '%s' "$val" | base64 -d 2>/dev/null || true)
+              [[ "$dec" == /ipfs/* ]] && val=$dec
+            fi
+
             echo "$label: secuencia=$seq  valor=$val"
+            if [ -z "$val" ]; then
+              echo "  JSON recibido: $(printf '%s' "$json" | head -c 600)"
+            fi
             if [[ "$val" == /ipfs/* ]] && [ "$seq" -gt "$best_seq" ]; then
               best_seq=$seq; best_path=$val
             fi
@@ -102,6 +119,7 @@ jobs:
 
           if [ "$ok" != true ]; then
             echo "ERROR: no se pudo descargar el contenido."
+            echo "--- daemon.log (final) ---"
             tail -n 30 "$RUNNER_TEMP/daemon.log" || true
             exit 1
           fi
@@ -114,6 +132,9 @@ jobs:
       # ------------------------------------------------------------
       - name: Validar lista
         run: |
+          exec > >(tee -a run.log) 2>&1
+          echo "=== Validar lista ==="
+
           # Quita \r y líneas vacías finales
           norm() {
             tr -d '\r' < "$1" | awk '
@@ -149,6 +170,9 @@ jobs:
         env:
           RENTRY_EDIT_CODE: ${{ secrets.RENTRY_EDIT_CODE }}
         run: |
+          exec > >(tee -a run.log) 2>&1
+          echo "=== Sincronizar con Rentry ==="
+
           [ -n "$RENTRY_EDIT_CODE" ] || { echo "ERROR: falta el secreto RENTRY_EDIT_CODE"; exit 1; }
 
           norm() {
@@ -214,3 +238,25 @@ jobs:
           echo "ERROR: el contenido público no coincide con la lista descargada."
           diff -u canales.m3u publico.norm | head -n 60 || true
           exit 1
+
+      # ------------------------------------------------------------
+      # 4. Si algo falla, guardar error.log en el repo
+      # ------------------------------------------------------------
+      - name: Guardar error.log
+        if: failure()
+        run: |
+          sleep 2
+          {
+            echo "=========================================="
+            echo "ERROR EN ACTUALIZACIÓN DE LISTA"
+            echo "Fecha UTC: $(date -u '+%Y-%m-%d %H:%M:%S')"
+            echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "=========================================="
+            cat run.log 2>/dev/null || echo "(sin registro)"
+          } > error.log
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add error.log
+          git commit -m "error.log: fallo en la actualización" || echo "Sin cambios en error.log."
+          git push origin gh-pages || echo "AVISO: no se pudo subir error.log."
