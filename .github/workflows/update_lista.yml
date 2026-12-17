@@ -441,6 +441,7 @@ jobs:
             exit 1
           fi
 
+
       # ============================================================
       # 7. Verificar publicación
       # ============================================================
@@ -486,20 +487,55 @@ jobs:
             exit 1
           fi
 
-          jq -r '.content.text // .content // empty' \
-            "$RESPONSE_FILE" > rentry_verificado.m3u
+          # Extraer el texto publicado
+          jq -er '
+            if (.content | type) == "object" then
+              .content.text
+            elif (.content | type) == "string" then
+              .content
+            else
+              error("Formato de contenido inesperado")
+            end
+          ' "$RESPONSE_FILE" > rentry_verificado.m3u
 
-          sed -i 's/\r$//' rentry_verificado.m3u
+          # Normalizar saltos de línea y finales de archivo
+          for FILE in canales.m3u rentry_verificado.m3u; do
+            perl -0777 -i -pe '
+              s/\r\n/\n/g;
+              s/\r/\n/g;
+              s/\n*\z/\n/;
+            ' "$FILE"
+          done
+
+          LOCAL_SHA=$(sha256sum canales.m3u | awk '{print $1}')
+          REMOTE_SHA=$(sha256sum rentry_verificado.m3u | awk '{print $1}')
+
+          echo "=========================================="
+          echo "SHA256 LOCAL : $LOCAL_SHA"
+          echo "SHA256 RENTRY: $REMOTE_SHA"
+          echo "=========================================="
 
           if cmp -s canales.m3u rentry_verificado.m3u; then
             echo "=========================================="
             echo "VERIFICACIÓN CORRECTA"
-            echo "Rentry contiene exactamente la nueva lista."
+            echo "Rentry contiene la nueva lista."
             echo "=========================================="
           else
             echo "ERROR: El contenido publicado no coincide."
+            echo ""
+            echo "Primeras diferencias encontradas:"
+            diff -u canales.m3u rentry_verificado.m3u | head -80 || true
+
+            echo ""
+            echo "Tamaño local:"
+            wc -c canales.m3u
+
+            echo "Tamaño Rentry:"
+            wc -c rentry_verificado.m3u
+
             exit 1
           fi
+
 
       # ============================================================
       # 8. Guardar error.log si algo falla
