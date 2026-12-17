@@ -77,10 +77,7 @@ jobs:
 
           ipfs init
 
-          ipfs config Routing.Type autoclient
-
-          ipfs config --json Routing.DelegatedRouters \
-            '["https://delegated-ipfs.dev"]'
+          ipfs config Routing.Type dhtclient
 
           echo "Configuración:"
           ipfs config Routing.Type
@@ -157,6 +154,7 @@ jobs:
 
             if RESOLVED=$(timeout 360 ipfs name resolve \
               --recursive \
+              --nocache \
               --dht-timeout=5m \
               "$IPNS_NAME" \
               2>"$RUNNER_TEMP/ipns-resolve.err"); then
@@ -260,6 +258,28 @@ jobs:
           echo "Entradas EXTINF: $EXTINF_COUNT"
           echo "SHA256: $(sha256sum "$OUTPUT" | awk '{print $1}')"
           echo "=========================================="
+
+echo "=========================================="
+echo "VALIDANDO INTEGRIDAD DE LA LISTA"
+echo "=========================================="
+
+ENTRIES=$(grep -c '^#EXTINF' canales.m3u || true)
+LINES=$(wc -l < canales.m3u)
+SIZE=$(wc -c < canales.m3u)
+
+echo "Entradas EXTINF: $ENTRIES"
+echo "Líneas: $LINES"
+echo "Tamaño: $SIZE bytes"
+
+# Protección temporal: sabemos que la versión
+# original descargada contiene 53 entradas.
+if [ "$ENTRIES" -lt 53 ]; then
+  echo "ERROR: La lista contiene menos de 53 entradas."
+  echo "Se cancela la publicación para evitar perder canales."
+  exit 1
+fi
+
+echo "Validación superada."
 
       # ============================================================
       # 4. Obtener contenido actual de Rentry
