@@ -1,598 +1,194 @@
-
-name: Actualizar Lista
+name: Actualizar lista en Rentry
 
 on:
-  push:
-    branches:
-      - gh-pages
-    paths-ignore:
-      - error.log
-
-  workflow_dispatch:
-
   schedule:
     - cron: "0 11 * * *"
+  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: actualizar-lista-rentry
   cancel-in-progress: false
 
+env:
+  IPNS_NAME: k51qzi5uqu5dh5qej4b9wlcr5i6vhc7rcfkekhrxqek5c9lk6gdaiik820fecs
+  FILE_NAME: hashes_acestream.m3u
+  RENTRY_BASE: https://rentry.co
+  RENTRY_PAGE: gd3kg
+
 jobs:
-  update-lista:
+  sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     steps:
-
-      # ============================================================
-      # 1. Instalar Kubo
-      # ============================================================
-
-      - name: Instalar Kubo
-        shell: bash
+      # ------------------------------------------------------------
+      # 1. Descargar la lista desde varios gateways públicos
+      # ------------------------------------------------------------
+      - name: Descargar desde gateways
         run: |
-          set -Eeuo pipefail
+          mkdir -p src
+          i=0
+          for gw in https://ipfs.io https://dweb.link https://trustless-gateway.link; do
+            i=$((i + 1))
+            echo "→ $gw"
+            curl -fsSL --retry 2 --retry-delay 5 --max-time 90 \
+              -o "src/gateway$i.m3u" \
+              "$gw/ipns/$IPNS_NAME/$FILE_NAME" \
+              || { echo "  falló"; rm -f "src/gateway$i.m3u"; }
+          done
 
-          KUBO_VERSION="0.43.2"
-          ARCHIVE="kubo_v${KUBO_VERSION}_linux-amd64.tar.gz"
-          URL="https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${ARCHIVE}"
-
-          echo "=========================================="
-          echo "INSTALANDO KUBO"
-          echo "=========================================="
-
-          curl --fail --show-error --location \
-            --retry 5 --retry-all-errors --retry-delay 5 \
-            --connect-timeout 60 --max-time 300 \
-            "$URL" -o "$ARCHIVE"
-
-          tar -xzf "$ARCHIVE"
-
-          sudo install -m 0755 kubo/ipfs /usr/local/bin/ipfs
-
-          ipfs version
-
-
-      # ============================================================
-      # 2. Inicializar IPFS, resolver IPNS y descargar la lista
-      # ============================================================
-
-      - name: Descargar lista desde IPFS
-        shell: bash
+      # ------------------------------------------------------------
+      # 2. Descargar con Kubo (resuelve el IPNS directamente)
+      #    Es una fuente más: si falla, no se detiene el workflow.
+      # ------------------------------------------------------------
+      - name: Descargar con Kubo
+        continue-on-error: true
         run: |
-          set -Eeuo pipefail
+          VERSION=$(curl -fsSL https://dist.ipfs.tech/kubo/versions | grep -v -- '-rc' | tail -n 1)
+          echo "Kubo $VERSION"
+          curl -fsSL --retry 3 \
+            "https://dist.ipfs.tech/kubo/${VERSION}/kubo_${VERSION}_linux-amd64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
 
-          export IPFS_PATH="$RUNNER_TEMP/ipfs-repo"
+          export PATH="$RUNNER_TEMP/kubo:$PATH"
+          export IPFS_PATH="$RUNNER_TEMP/ipfs"
 
-          IPNS_NAME="k51qzi5uqu5dh5qej4b9wlcr5i6vhc7rcfkekhrxqek5c9lk6gdaiik820fecs"
-          FILE_PATH="hashes_acestream.m3u"
-          OUTPUT="canales.m3u"
+          ipfs init -q
+          ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
+          DAEMON=$!
+          trap 'kill $DAEMON 2>/dev/null || true' EXIT
 
-          echo "=========================================="
-          echo "INICIALIZANDO KUBO"
-          echo "=========================================="
-
-          ipfs init
-
-          ipfs config Routing.Type dhtclient
-
-          echo "Configuración:"
-          ipfs config Routing.Type
-          ipfs config Routing.DelegatedRouters
-
-          echo "=========================================="
-          echo "ARRANCANDO DAEMON"
-          echo "=========================================="
-
-          nohup ipfs daemon \
-            > "$RUNNER_TEMP/ipfs-daemon.log" 2>&1 &
-
-          DAEMON_PID=$!
-
-          echo "PID del daemon: $DAEMON_PID"
-
-          # Comprobar que la API responde realmente.
-          # No basta con que ipfs id devuelva código 0.
-
-          READY=false
-
-          for attempt in $(seq 1 90); do
-
-            if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
-              echo "ERROR: El daemon ha terminado."
-              break
-            fi
-
-            if curl --silent --show-error \
-              --max-time 3 \
-              --request POST \
-              http://127.0.0.1:5001/api/v0/id \
-              -o "$RUNNER_TEMP/ipfs-id.json" 2>/dev/null; then
-
-              if jq -e '
-                (.ID | type == "string") and
-                (.Addresses | type == "array") and
-                (.Protocols | type == "array")
-              ' "$RUNNER_TEMP/ipfs-id.json" >/dev/null 2>&1; then
-
-                READY=true
-                break
-              fi
-            fi
-
+          for _ in $(seq 60); do
+            curl -fs -X POST http://127.0.0.1:5001/api/v0/version >/dev/null && break
             sleep 2
           done
 
-          if [ "$READY" != "true" ]; then
-            echo "ERROR: El daemon no está preparado."
-            echo "Últimas líneas del registro:"
-            tail -n 150 "$RUNNER_TEMP/ipfs-daemon.log" || true
-            exit 1
-          fi
+          CID_PATH=$(ipfs name resolve --nocache --timeout=4m "/ipns/$IPNS_NAME")
+          echo "IPNS → $CID_PATH"
+          ipfs cat --timeout=3m "$CID_PATH/$FILE_NAME" > src/kubo.m3u
 
-          echo "Kubo está preparado."
-          jq '{ID, Addresses, AgentVersion}' \
-            "$RUNNER_TEMP/ipfs-id.json"
-
-          # ========================================================
-          # Resolver IPNS
-          # ========================================================
-
-          echo "=========================================="
-          echo "RESOLVIENDO IPNS"
-          echo "=========================================="
-
-          RESOLVED=""
-          RESOLVE_OK=false
-
-          for attempt in 1 2 3 4 5; do
-
-            echo "Intento $attempt de 5..."
-
-            if RESOLVED=$(timeout 360 ipfs name resolve \
-              --recursive \
-              --nocache \
-              --dht-timeout=5m \
-              "$IPNS_NAME" \
-              2>"$RUNNER_TEMP/ipns-resolve.err"); then
-
-              if [[ "$RESOLVED" == /ipfs/* ]]; then
-                RESOLVE_OK=true
-                break
-              fi
-            fi
-
-            echo "No se pudo resolver IPNS:"
-            cat "$RUNNER_TEMP/ipns-resolve.err" || true
-
-            if [ "$attempt" -lt 5 ]; then
-              sleep 15
-            fi
-          done
-
-          if [ "$RESOLVE_OK" != "true" ]; then
-            echo "ERROR: No se pudo resolver el IPNS."
-            echo "Peers conectados:"
-            ipfs swarm peers | head -n 30 || true
-            echo "Registro del daemon:"
-            tail -n 200 "$RUNNER_TEMP/ipfs-daemon.log" || true
-            exit 1
-          fi
-
-          echo "IPNS resuelto: $RESOLVED"
-
-          # ========================================================
-          # Descargar archivo
-          # ========================================================
-
-          echo "=========================================="
-          echo "DESCARGANDO LISTA M3U"
-          echo "=========================================="
-
-          DOWNLOAD_OK=false
-
-          for attempt in 1 2 3; do
-
-            echo "Descarga: intento $attempt de 3..."
-
-            rm -f "$OUTPUT"
-
-            if timeout 300 ipfs cat \
-              "${RESOLVED}/${FILE_PATH}" > "$OUTPUT"; then
-
-              if [ -s "$OUTPUT" ]; then
-                DOWNLOAD_OK=true
-                break
-              fi
-            fi
-
-            echo "Descarga fallida."
-
-            if [ "$attempt" -lt 3 ]; then
-              sleep 10
-            fi
-          done
-
-          if [ "$DOWNLOAD_OK" != "true" ]; then
-            echo "ERROR: No se pudo descargar la lista."
-            tail -n 200 "$RUNNER_TEMP/ipfs-daemon.log" || true
-            exit 1
-          fi
-
-          # ========================================================
-          # Validar M3U
-          # ========================================================
-
-          sed -i 's/\r$//' "$OUTPUT"
-
-          if [ ! -s "$OUTPUT" ]; then
-            echo "ERROR: Archivo vacío."
-            exit 1
-          fi
-
-          FIRST_LINE="$(head -n 1 "$OUTPUT")"
-
-          if [[ "$FIRST_LINE" != "#EXTM3U"* ]]; then
-            echo "ERROR: Cabecera M3U incorrecta."
-            head -n 10 "$OUTPUT"
-            exit 1
-          fi
-
-          EXTINF_COUNT=$(grep -c '^#EXTINF' "$OUTPUT" || true)
-
-          if [ "$EXTINF_COUNT" -eq 0 ]; then
-            echo "ERROR: No hay entradas EXTINF."
-            exit 1
-          fi
-
-          echo "=========================================="
-          echo "DESCARGA IPFS COMPLETADA"
-          echo "=========================================="
-          echo "CID: $RESOLVED"
-          echo "Archivo: $OUTPUT"
-          echo "Tamaño: $(wc -c < "$OUTPUT") bytes"
-          echo "Líneas: $(wc -l < "$OUTPUT")"
-          echo "Entradas EXTINF: $EXTINF_COUNT"
-          echo "SHA256: $(sha256sum "$OUTPUT" | awk '{print $1}')"
-          echo "=========================================="
-
-      # ============================================================
-      # 4. Obtener contenido actual de Rentry
-      # ============================================================
-
-      - name: Obtener versión actual de Rentry
-        id: rentry_current
-        env:
-          RENTRY_EDIT_CODE: ${{ secrets.RENTRY_EDIT_CODE }}
-        shell: bash
+      # ------------------------------------------------------------
+      # 3. Validar candidatos y quedarse con el más completo
+      # ------------------------------------------------------------
+      - name: Elegir la mejor versión
         run: |
-          set -Eeuo pipefail
-
-          if [ -z "${RENTRY_EDIT_CODE:-}" ]; then
-            echo "ERROR: Falta el secreto RENTRY_EDIT_CODE."
-            exit 1
-          fi
-
-          RESPONSE_FILE="rentry_response.json"
-
-          SUCCESS=false
-
-          echo "Consultando Rentry..."
-
-          for attempt in 1 2 3; do
-            echo "Intento $attempt de 3..."
-
-            HTTP_CODE=$(curl \
-              --silent \
-              --show-error \
-              --location \
-              --output "$RESPONSE_FILE" \
-              --write-out "%{http_code}" \
-              --connect-timeout 30 \
-              --max-time 90 \
-              --retry 2 \
-              --retry-all-errors \
-              --retry-delay 5 \
-              --request POST \
-              "https://rentry.org/api/fetch/gd3kg" \
-              --data-urlencode "edit_code=${RENTRY_EDIT_CODE}") || true
-
-            echo "HTTP: $HTTP_CODE"
-
-            if [ "$HTTP_CODE" = "200" ] && jq -e . "$RESPONSE_FILE" >/dev/null 2>&1; then
-              SUCCESS=true
-              break
-            fi
-
-            if [ "$attempt" -lt 3 ]; then
-              sleep 10
-            fi
-          done
-
-          if [ "$SUCCESS" != "true" ]; then
-            echo "ERROR: No se pudo consultar Rentry."
-            cat "$RESPONSE_FILE" || true
-            exit 1
-          fi
-
-          RENTRY_STATUS=$(jq -r '.status // empty' "$RESPONSE_FILE")
-
-          if [ "$RENTRY_STATUS" != "200" ]; then
-            echo "ERROR: Rentry devolvió status $RENTRY_STATUS."
-            jq . "$RESPONSE_FILE" || true
-            exit 1
-          fi
-
-          jq -r '.content.text // .content // empty' \
-            "$RESPONSE_FILE" > rentry_actual.m3u
-
-          if [ ! -s rentry_actual.m3u ]; then
-            echo "ERROR: No se pudo extraer el contenido de Rentry."
-            exit 1
-          fi
-
-          sed -i 's/\r$//' rentry_actual.m3u
-
-          echo "Contenido actual de Rentry obtenido."
-
-      # ============================================================
-      # 5. Comparar listas
-      # ============================================================
-
-      - name: Comparar contenido y SHA256
-        id: compare
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          NEW_SHA256=$(sha256sum canales.m3u | awk '{print $1}')
-          OLD_SHA256=$(sha256sum rentry_actual.m3u | awk '{print $1}')
-
-          echo "=========================================="
-          echo "COMPARACIÓN DE CONTENIDO"
-          echo "=========================================="
-          echo "SHA256 Rentry: $OLD_SHA256"
-          echo "SHA256 nuevo : $NEW_SHA256"
-          echo "=========================================="
-
-          if cmp -s canales.m3u rentry_actual.m3u; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "No hay cambios. Rentry no se modificará."
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "Se han detectado cambios."
-          fi
-
-      # ============================================================
-      # 6. Actualizar Rentry solamente si hay cambios
-      # ============================================================
-
-      - name: Actualizar Rentry
-        id: rentry_update
-        if: success() && steps.compare.outputs.changed == 'true'
-        env:
-          RENTRY_EDIT_CODE: ${{ secrets.RENTRY_EDIT_CODE }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          RESPONSE_FILE="rentry_update_response.json"
-          UPDATED=false
-
-          echo "Actualizando Rentry gd3kg..."
-
-          for attempt in 1 2 3; do
-            echo "Intento $attempt de 3..."
-
-            HTTP_CODE=$(curl \
-              --silent \
-              --show-error \
-              --location \
-              --output "$RESPONSE_FILE" \
-              --write-out "%{http_code}" \
-              --connect-timeout 30 \
-              --max-time 120 \
-              --retry 2 \
-              --retry-all-errors \
-              --retry-delay 5 \
-              --request POST \
-              "https://rentry.org/api/edit/gd3kg" \
-              --data-urlencode "edit_code=${RENTRY_EDIT_CODE}" \
-              --data-urlencode "text@canales.m3u") || true
-
-            echo "HTTP: $HTTP_CODE"
-
-            if [ "$HTTP_CODE" = "200" ] && jq -e . "$RESPONSE_FILE" >/dev/null 2>&1; then
-
-              RENTRY_STATUS=$(jq -r '.status // empty' "$RESPONSE_FILE")
-
-              if [ "$RENTRY_STATUS" = "200" ]; then
-                UPDATED=true
-                echo "Rentry actualizado correctamente."
-                break
-              fi
-
-              echo "Rentry devolvió status: $RENTRY_STATUS"
-              jq . "$RESPONSE_FILE" || true
-
-              if [ "$RENTRY_STATUS" = "429" ] || [ "$RENTRY_STATUS" = "503" ]; then
-                if [ "$attempt" -lt 3 ]; then
-                  sleep 20
-                  continue
-                fi
-              fi
-
-              exit 1
-            fi
-
-            if [ "$attempt" -lt 3 ]; then
-              sleep 10
-            fi
-          done
-
-          if [ "$UPDATED" != "true" ]; then
-            echo "ERROR: No se pudo actualizar Rentry."
-            cat "$RESPONSE_FILE" || true
-            exit 1
-          fi
-
-
-
-      # ============================================================
-      # 7. Verificar publicación REAL en Rentry
-      # ============================================================
-
-      - name: Verificar contenido público de Rentry
-        if: success() && steps.compare.outputs.changed == 'true'
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          echo "=========================================="
-          echo "VERIFICANDO RENTRY PUBLICO"
-          echo "=========================================="
-
-          VERIFIED=false
-
-          for attempt in 1 2 3 4 5; do
-            echo "Intento $attempt de 5..."
-
-            HTTP_CODE=$(curl \
-              --silent \
-              --show-error \
-              --location \
-              --output rentry_publico.m3u \
-              --write-out "%{http_code}" \
-              --connect-timeout 30 \
-              --max-time 90 \
-              --header "Cache-Control: no-cache, no-store" \
-              --header "Pragma: no-cache" \
-              "https://rentry.org/gd3kg/raw?verify=${GITHUB_RUN_ID}-${attempt}-$(date +%s)") || true
-
-            echo "HTTP: $HTTP_CODE"
-
-            if [ "$HTTP_CODE" != "200" ]; then
-              echo "No se pudo recuperar el contenido público."
-              [ "$attempt" -lt 5 ] && sleep 15
-              continue
-            fi
-
-            # Comprobar que la respuesta es realmente una M3U
-            if ! grep -q '^#EXTM3U' rentry_publico.m3u; then
-              echo "La respuesta pública no parece una lista M3U."
-              head -20 rentry_publico.m3u
-              [ "$attempt" -lt 5 ] && sleep 15
-              continue
-            fi
-
-            # Normalizar solamente finales de línea
-            sed -i 's/\r$//' canales.m3u
-            sed -i 's/\r$//' rentry_publico.m3u
-
-            LOCAL_ENTRIES=$(grep -c '^#EXTINF' canales.m3u || true)
-            PUBLIC_ENTRIES=$(grep -c '^#EXTINF' rentry_publico.m3u || true)
-
-            LOCAL_SHA=$(sha256sum canales.m3u | awk '{print $1}')
-            PUBLIC_SHA=$(sha256sum rentry_publico.m3u | awk '{print $1}')
-
-            echo "Entradas locales : $LOCAL_ENTRIES"
-            echo "Entradas públicas: $PUBLIC_ENTRIES"
-            echo "SHA256 local     : $LOCAL_SHA"
-            echo "SHA256 público   : $PUBLIC_SHA"
-
-            if cmp -s canales.m3u rentry_publico.m3u; then
-              VERIFIED=true
-              echo "PUBLICACION PUBLICA VERIFICADA."
-              break
-            fi
-
-            echo "El contenido público todavía no coincide."
-
-            if [ "$attempt" -lt 5 ]; then
-              sleep 15
-            fi
-          done
-
-          if [ "$VERIFIED" != "true" ]; then
-            echo "=========================================="
-            echo "ERROR: RENTRY PUBLICO NO COINCIDE"
-            echo "=========================================="
-
-            echo "Diferencias:"
-            diff -u canales.m3u rentry_publico.m3u | head -100 || true
-
-            exit 1
-          fi
-
-
-      # ============================================================
-      # 8. Guardar error.log si algo falla
-      # ============================================================
-
-      - name: Guardar registro de error
-        if: failure()
-        uses: actions/checkout@v5
-        with:
-          ref: gh-pages
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Crear y publicar error.log
-        if: failure()
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          {
-            echo "=========================================="
-            echo "ERROR EN ACTUALIZACIÓN DE LISTA"
-            echo "=========================================="
-            echo "Fecha UTC: $(date -u '+%Y-%m-%d %H:%M:%S')"
-            echo "Workflow: $GITHUB_WORKFLOW"
-            echo "Run ID: $GITHUB_RUN_ID"
-            echo "Commit: $GITHUB_SHA"
-            echo "=========================================="
-          } > error.log
-
-          git config user.name "canalaces"
-          git config user.email "canalaces@gmail.com"
-
-          git add error.log
-
-          git commit \
-            -m "Log de error de actualización [$(date -u '+%Y-%m-%d %H:%M:%S')]" \
-            || echo "No hay cambios en error.log."
-
-          git push origin gh-pages || {
-            echo "AVISO: No se pudo subir error.log."
+          # Quita \r y líneas vacías finales
+          norm() {
+            tr -d '\r' < "$1" | awk '
+              { l[NR] = $0 }
+              END {
+                n = NR
+                while (n > 0 && l[n] ~ /^[[:space:]]*$/) n--
+                for (i = 1; i <= n; i++) print l[i]
+              }'
           }
 
-      # ============================================================
-      # 9. Resumen final
-      # ============================================================
+          best=""; best_n=0; best_b=0
 
-      - name: Resumen
-        if: success()
-        shell: bash
-        run: |
-          echo "=========================================="
-          echo "PROCESO COMPLETADO"
-          echo "=========================================="
+          printf '%-26s %9s %12s  %s\n' FUENTE ENTRADAS BYTES SHA256
+          for f in src/*.m3u; do
+            [ -s "$f" ] || continue
+            norm "$f" > "$f.norm"
 
-          if [ "${{ steps.compare.outputs.changed }}" = "true" ]; then
-            echo "Rentry ha sido actualizado."
-          else
-            echo "No había cambios."
-            echo "Rentry no necesitaba actualización."
+            if ! head -n 1 "$f.norm" | grep -q '^#EXTM3U'; then
+              echo "descartado (no es M3U): $f"
+              continue
+            fi
+
+            n=$(grep -c '^#EXTINF' "$f.norm" || true)
+            b=$(wc -c < "$f.norm")
+            printf '%-26s %9s %12s  %s\n' "$f" "$n" "$b" "$(sha256sum "$f.norm" | cut -c1-12)"
+
+            if [ "$n" -gt "$best_n" ] || { [ "$n" -eq "$best_n" ] && [ "$b" -gt "$best_b" ]; }; then
+              best="$f.norm"; best_n=$n; best_b=$b
+            fi
+          done
+
+          if [ -z "$best" ] || [ "$best_n" -eq 0 ]; then
+            echo "ERROR: ninguna fuente devolvió una lista M3U válida."
+            exit 1
           fi
 
-          echo ""
-          echo "Rentry:"
-          echo "https://rentry.org/gd3kg"
-          echo ""
-          echo "Lista RAW:"
-          echo "https://rentry.org/gd3kg/raw"
+          cp "$best" canales.m3u
+          echo "Elegida: $best ($best_n entradas)"
+          {
+            echo "### Lista descargada"
+            echo "- Fuente elegida: \`$best\`"
+            echo "- Entradas: $best_n"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-          echo "=========================================="
+      # ------------------------------------------------------------
+      # 4. Comparar con Rentry y actualizar solo si hay cambios
+      # ------------------------------------------------------------
+      - name: Sincronizar con Rentry
+        env:
+          RENTRY_EDIT_CODE: ${{ secrets.RENTRY_EDIT_CODE }}
+        run: |
+          [ -n "$RENTRY_EDIT_CODE" ] || { echo "ERROR: falta el secreto RENTRY_EDIT_CODE"; exit 1; }
+
+          norm() {
+            tr -d '\r' < "$1" | awk '
+              { l[NR] = $0 }
+              END {
+                n = NR
+                while (n > 0 && l[n] ~ /^[[:space:]]*$/) n--
+                for (i = 1; i <= n; i++) print l[i]
+              }'
+          }
+
+          # api <fetch|edit> [argumentos de curl]  → respuesta en resp.json
+          api() {
+            local endpoint=$1; shift
+            local code attempt
+            for attempt in 1 2 3; do
+              code=$(curl -sS --max-time 90 -o resp.json -w '%{http_code}' \
+                -X POST "$RENTRY_BASE/api/$endpoint/$RENTRY_PAGE" "$@") || code=000
+              if [ "$code" = 200 ] && [ "$(jq -r '.status // empty' resp.json 2>/dev/null)" = 200 ]; then
+                return 0
+              fi
+              echo "  $endpoint intento $attempt: HTTP $code" >&2
+              sleep $((attempt * 10))
+            done
+            return 1
+          }
+
+          echo "Consultando Rentry..."
+          api fetch --data-urlencode "edit_code=$RENTRY_EDIT_CODE" \
+            || { echo "ERROR: no se pudo leer Rentry"; exit 1; }
+
+          jq -r '.content.text // empty' resp.json > rentry.raw
+          norm rentry.raw > rentry.norm
+
+          if cmp -s canales.m3u rentry.norm; then
+            echo "Sin cambios: Rentry ya está actualizado."
+            echo "- Rentry: sin cambios" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "Hay cambios, actualizando Rentry..."
+          api edit \
+            --data-urlencode "edit_code=$RENTRY_EDIT_CODE" \
+            --data-urlencode "text@canales.m3u" \
+            || { echo "ERROR: no se pudo actualizar Rentry"; exit 1; }
+
+          echo "Verificando publicación..."
+          for attempt in 1 2 3 4 5; do
+            sleep 10
+            if curl -fsS --max-time 60 -o publico.raw \
+                 "$RENTRY_BASE/$RENTRY_PAGE/raw?cb=$(date +%s)"; then
+              norm publico.raw > publico.norm
+              if cmp -s canales.m3u publico.norm; then
+                echo "Verificado: el contenido público coincide."
+                echo "- Rentry: actualizado y verificado" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            fi
+            echo "  intento $attempt: todavía no coincide"
+          done
+
+          echo "ERROR: el contenido público no coincide con la lista descargada."
+          diff -u canales.m3u publico.norm | head -n 60 || true
+          exit 1
