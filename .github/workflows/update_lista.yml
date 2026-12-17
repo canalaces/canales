@@ -25,13 +25,13 @@ jobs:
 
     steps:
       # ------------------------------------------------------------
-      # 1. Resolver el IPNS con Kubo y descargar el contenido
+      # 1. Obtener el registro IPNS más reciente y descargar la lista
       # ------------------------------------------------------------
       - name: Descargar lista
         timeout-minutes: 12
         run: |
           set -Eeuo pipefail
-          mkdir -p src
+          mkdir -p src rec
 
           KUBO_VERSION="0.43.2"
           ARCHIVE="kubo_v${KUBO_VERSION}_linux-amd64.tar.gz"
@@ -46,41 +46,59 @@ jobs:
           export PATH="$RUNNER_TEMP/kubo:$PATH" IPFS_PATH="$RUNNER_TEMP/ipfs"
           ipfs init > /dev/null
           ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
-          trap 'kill $! 2>/dev/null || true' EXIT
+          DAEMON=$!
+          trap 'kill $DAEMON 2>/dev/null || true' EXIT
 
           for _ in $(seq 30); do
             curl -fs -X POST http://127.0.0.1:5001/api/v0/version >/dev/null && break
             sleep 1
           done
 
-          # Resolver IPNS → CID
-          P=$(ipfs name resolve --nocache --timeout=90s "/ipns/$IPNS_NAME")
-          CID=${P#/ipfs/}
-          echo "IPNS → $P"
+          # --- Pedir el registro IPNS por dos vías ---
+          curl -fsS --max-time 30 \
+            -H 'Accept: application/vnd.ipfs.ipns-record' \
+            "https://delegated-ipfs.dev/routing/v1/ipns/$IPNS_NAME" \
+            -o rec/delegated.rec || echo "delegated-ipfs.dev: sin respuesta"
 
+          timeout 90 ipfs routing get "/ipns/$IPNS_NAME" > rec/dht.rec 2>/dev/null \
+            || echo "DHT: sin respuesta"
+
+          # --- Quedarse con el de mayor número de secuencia ---
+          best_path=""; best_seq=-1
+
+          inspect() {
+            local label=$1 file=$2 json val seq
+            if [ ! -s "$file" ]; then echo "$label: sin registro"; return 0; fi
+            json=$(ipfs name inspect --enc=json < "$file" 2>/dev/null) \
+              || { echo "$label: registro ilegible"; return 0; }
+            val=$(jq -r '.Value // empty' <<< "$json")
+            seq=$(jq -r '.Sequence // 0' <<< "$json")
+            echo "$label: secuencia=$seq  valor=$val"
+            if [[ "$val" == /ipfs/* ]] && [ "$seq" -gt "$best_seq" ]; then
+              best_seq=$seq; best_path=$val
+            fi
+          }
+
+          inspect "delegated-ipfs.dev" rec/delegated.rec
+          inspect "DHT               " rec/dht.rec
+
+          # Último recurso: resolución normal de Kubo
+          if [ -z "$best_path" ]; then
+            echo "Usando ipfs name resolve como último recurso"
+            best_path=$(ipfs name resolve --nocache --timeout=90s "/ipns/$IPNS_NAME")
+          fi
+
+          echo "Elegido: $best_path"
+
+          # --- Descargar el contenido ---
           ok=false
-
-          # Primero, gateways por CID (rápido)
-          for gw in https://dweb.link https://w3s.link https://ipfs.io; do
-            if curl -fsSL --max-time 20 -o src/kubo.m3u "$gw/ipfs/$CID/$FILE_NAME" \
-               && head -n 1 src/kubo.m3u | grep -q '^#EXTM3U'; then
-              echo "Descargado desde $gw"
+          for attempt in 1 2; do
+            echo "Descargando, intento $attempt..."
+            if ipfs cat --timeout=240s "$best_path/$FILE_NAME" > src/kubo.m3u; then
               ok=true
               break
             fi
-            echo "$gw falló"
           done
-
-          # Si no, Kubo directo (más lento)
-          if [ "$ok" != true ]; then
-            for attempt in 1 2; do
-              echo "Kubo cat, intento $attempt..."
-              if ipfs cat --timeout=240s "$P/$FILE_NAME" > src/kubo.m3u; then
-                ok=true
-                break
-              fi
-            done
-          fi
 
           if [ "$ok" != true ]; then
             echo "ERROR: no se pudo descargar el contenido."
@@ -89,6 +107,7 @@ jobs:
           fi
 
           echo "Descargado: $(wc -c < src/kubo.m3u) bytes"
+          echo "- Registro IPNS elegido: \`$best_path\` (secuencia $best_seq)" >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
       # 2. Validar la lista descargada
@@ -121,10 +140,7 @@ jobs:
           echo "Entradas: $n"
           echo "Bytes   : $(wc -c < canales.m3u)"
           echo "SHA256  : $(sha256sum canales.m3u | cut -c1-16)"
-          {
-            echo "### Lista descargada"
-            echo "- Entradas: $n"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "- Entradas: $n" >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
       # 3. Comparar con Rentry y actualizar solo si hay cambios
