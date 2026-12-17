@@ -107,6 +107,14 @@ jobs:
 
           echo "Elegido: $best_path"
 
+          # --- Diagnóstico: comparar las dos versiones ---
+          for c in QmYSafzvNwYbUXhWn32jsBgK2TL3AuQ9VG1LRsmiY17CeR QmciJhNAp5RLMYW7Xkmdm8d8qNaKsmLZphhN6jCTVSRRBg; do
+            ipfs cat --timeout=120s "/ipfs/$c/$FILE_NAME" > "rec/$c.m3u" 2>/dev/null || echo "$c: no descargable"
+            echo "$c: $(grep -c '^#EXTINF' "rec/$c.m3u" 2>/dev/null || true) entradas, $(wc -c < "rec/$c.m3u" 2>/dev/null || true) bytes"
+          done
+          diff <(tr -d '\r' < rec/QmYSafzvNwYbUXhWn32jsBgK2TL3AuQ9VG1LRsmiY17CeR.m3u) \
+               <(tr -d '\r' < rec/QmciJhNAp5RLMYW7Xkmdm8d8qNaKsmLZphhN6jCTVSRRBg.m3u) | head -n 40 || true
+
           # --- Descargar el contenido ---
           ok=false
           for attempt in 1 2; do
