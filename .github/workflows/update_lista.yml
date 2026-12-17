@@ -1,4 +1,4 @@
-name: Actualizar lista en Rentry
+name: Actualizar Lista
 
 on:
   schedule:
@@ -21,58 +21,56 @@ env:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
 
     steps:
       # ------------------------------------------------------------
-      # 1. Descargar la lista desde varios gateways públicos
+      # 1. Descargar fuentes (gateways y Kubo en paralelo)
       # ------------------------------------------------------------
-      - name: Descargar desde gateways
+      - name: Descargar fuentes (en paralelo)
+        timeout-minutes: 3
         run: |
           mkdir -p src
+
+          # Gateways: un intento, 15 s máximo, todos a la vez
           i=0
-          for gw in https://dweb.link https://w3s.link https://trustless-gateway.link https://ipfs.io; do
+          for gw in https://w3s.link https://dweb.link https://trustless-gateway.link https://ipfs.io; do
             i=$((i + 1))
-            echo "→ $gw"
-            curl -fsSL --retry 4 --retry-all-errors --retry-delay 10 --max-time 90 \
-              -o "src/gateway$i.m3u" \
-              "$gw/ipns/$IPNS_NAME/$FILE_NAME" \
-              || { echo "  falló"; rm -f "src/gateway$i.m3u"; }
-            sleep 3
+            (
+              curl -fsSL --max-time 15 -o "src/gateway$i.m3u" \
+                "$gw/ipns/$IPNS_NAME/$FILE_NAME" \
+                || { echo "$gw falló"; rm -f "src/gateway$i.m3u"; }
+            ) &
           done
 
-      # ------------------------------------------------------------
-      # 2. Descargar con Kubo (resuelve el IPNS directamente)
-      #    Es una fuente más: si falla, no se detiene el workflow.
-      # ------------------------------------------------------------
-      - name: Descargar con Kubo
-        continue-on-error: true
-        run: |
-          VERSION=$(curl -fsSL https://dist.ipfs.tech/kubo/versions | grep -v -- '-rc' | tail -n 1)
-          echo "Kubo $VERSION"
-          curl -fsSL --retry 3 \
-            "https://dist.ipfs.tech/kubo/${VERSION}/kubo_${VERSION}_linux-amd64.tar.gz" \
-            | tar -xz -C "$RUNNER_TEMP"
+          # Kubo, en paralelo con los gateways
+          (
+            VERSION=$(curl -fsS --max-time 15 https://dist.ipfs.tech/kubo/versions | grep -v -- '-rc' | tail -n 1)
+            curl -fsSL --max-time 60 \
+              "https://dist.ipfs.tech/kubo/${VERSION}/kubo_${VERSION}_linux-amd64.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP" || { echo "Kubo: descarga falló"; exit 0; }
 
-          export PATH="$RUNNER_TEMP/kubo:$PATH"
-          export IPFS_PATH="$RUNNER_TEMP/ipfs"
+            export PATH="$RUNNER_TEMP/kubo:$PATH" IPFS_PATH="$RUNNER_TEMP/ipfs"
+            ipfs init -q
+            ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
+            trap 'kill $! 2>/dev/null || true' EXIT
 
-          ipfs init -q
-          ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
-          DAEMON=$!
-          trap 'kill $DAEMON 2>/dev/null || true' EXIT
+            for _ in $(seq 30); do
+              curl -fs -X POST http://127.0.0.1:5001/api/v0/version >/dev/null && break
+              sleep 1
+            done
 
-          for _ in $(seq 60); do
-            curl -fs -X POST http://127.0.0.1:5001/api/v0/version >/dev/null && break
-            sleep 2
-          done
+            P=$(ipfs name resolve --nocache --timeout=75s "/ipns/$IPNS_NAME") \
+              && ipfs cat --timeout=30s "$P/$FILE_NAME" > src/kubo.m3u \
+              && echo "Kubo OK: $P" \
+              || { echo "Kubo falló"; rm -f src/kubo.m3u; }
+          ) &
 
-          CID_PATH=$(ipfs name resolve --nocache --timeout=4m "/ipns/$IPNS_NAME")
-          echo "IPNS → $CID_PATH"
-          ipfs cat --timeout=3m "$CID_PATH/$FILE_NAME" > src/kubo.m3u
+          wait
+          ls -l src
 
       # ------------------------------------------------------------
-      # 3. Validar candidatos y quedarse con el más completo
+      # 2. Validar candidatos y quedarse con el más completo
       # ------------------------------------------------------------
       - name: Elegir la mejor versión
         run: |
@@ -122,7 +120,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 4. Comparar con Rentry y actualizar solo si hay cambios
+      # 3. Comparar con Rentry y actualizar solo si hay cambios
       # ------------------------------------------------------------
       - name: Sincronizar con Rentry
         env:
