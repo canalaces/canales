@@ -21,58 +21,48 @@ env:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       # ------------------------------------------------------------
-      # 1. Descargar fuentes (gateways y Kubo en paralelo)
+      # 1. Descargar la lista con Kubo (resuelve el IPNS directamente)
       # ------------------------------------------------------------
-      - name: Descargar fuentes (en paralelo)
-        timeout-minutes: 3
+      - name: Descargar con Kubo
+        timeout-minutes: 6
         run: |
+          set -Eeuo pipefail
           mkdir -p src
 
-          # Gateways: un intento, 15 s máximo, todos a la vez
-          i=0
-          for gw in https://w3s.link https://dweb.link https://trustless-gateway.link https://ipfs.io; do
-            i=$((i + 1))
-            (
-              curl -fsSL --max-time 15 -o "src/gateway$i.m3u" \
-                "$gw/ipns/$IPNS_NAME/$FILE_NAME" \
-                || { echo "$gw falló"; rm -f "src/gateway$i.m3u"; }
-            ) &
+          KUBO_VERSION="0.43.2"
+          ARCHIVE="kubo_v${KUBO_VERSION}_linux-amd64.tar.gz"
+
+          curl --fail --show-error --location \
+            --retry 5 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 30 --max-time 300 \
+            "https://github.com/ipfs/kubo/releases/download/v${KUBO_VERSION}/${ARCHIVE}" \
+            -o "$ARCHIVE"
+          tar -xzf "$ARCHIVE" -C "$RUNNER_TEMP"
+
+          export PATH="$RUNNER_TEMP/kubo:$PATH" IPFS_PATH="$RUNNER_TEMP/ipfs"
+          ipfs --version
+          ipfs init -q
+          ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
+          trap 'kill $! 2>/dev/null || true' EXIT
+
+          for _ in $(seq 30); do
+            curl -fs -X POST http://127.0.0.1:5001/api/v0/version >/dev/null && break
+            sleep 1
           done
 
-          # Kubo, en paralelo con los gateways
-          (
-            VERSION=$(curl -fsS --max-time 15 https://dist.ipfs.tech/kubo/versions | grep -v -- '-rc' | tail -n 1)
-            curl -fsSL --max-time 60 \
-              "https://dist.ipfs.tech/kubo/${VERSION}/kubo_${VERSION}_linux-amd64.tar.gz" \
-              | tar -xz -C "$RUNNER_TEMP" || { echo "Kubo: descarga falló"; exit 0; }
-
-            export PATH="$RUNNER_TEMP/kubo:$PATH" IPFS_PATH="$RUNNER_TEMP/ipfs"
-            ipfs init -q
-            ipfs daemon > "$RUNNER_TEMP/daemon.log" 2>&1 &
-            trap 'kill $! 2>/dev/null || true' EXIT
-
-            for _ in $(seq 30); do
-              curl -fs -X POST http://127.0.0.1:5001/api/v0/version >/dev/null && break
-              sleep 1
-            done
-
-            P=$(ipfs name resolve --nocache --timeout=75s "/ipns/$IPNS_NAME") \
-              && ipfs cat --timeout=30s "$P/$FILE_NAME" > src/kubo.m3u \
-              && echo "Kubo OK: $P" \
-              || { echo "Kubo falló"; rm -f src/kubo.m3u; }
-          ) &
-
-          wait
-          ls -l src
+          P=$(ipfs name resolve --nocache --timeout=90s "/ipns/$IPNS_NAME")
+          echo "IPNS → $P"
+          ipfs cat --timeout=60s "$P/$FILE_NAME" > src/kubo.m3u
+          echo "Descargado: $(wc -c < src/kubo.m3u) bytes"
 
       # ------------------------------------------------------------
-      # 2. Validar candidatos y quedarse con el más completo
+      # 2. Validar la lista descargada
       # ------------------------------------------------------------
-      - name: Elegir la mejor versión
+      - name: Validar lista
         run: |
           # Quita \r y líneas vacías finales
           norm() {
@@ -85,38 +75,24 @@ jobs:
               }'
           }
 
-          best=""; best_n=0; best_b=0
+          [ -s src/kubo.m3u ] || { echo "ERROR: archivo vacío."; exit 1; }
+          norm src/kubo.m3u > canales.m3u
 
-          printf '%-26s %9s %12s  %s\n' FUENTE ENTRADAS BYTES SHA256
-          for f in src/*.m3u; do
-            [ -s "$f" ] || continue
-            norm "$f" > "$f.norm"
-
-            if ! head -n 1 "$f.norm" | grep -q '^#EXTM3U'; then
-              echo "descartado (no es M3U): $f"
-              continue
-            fi
-
-            n=$(grep -c '^#EXTINF' "$f.norm" || true)
-            b=$(wc -c < "$f.norm")
-            printf '%-26s %9s %12s  %s\n' "$f" "$n" "$b" "$(sha256sum "$f.norm" | cut -c1-12)"
-
-            if [ "$n" -gt "$best_n" ] || { [ "$n" -eq "$best_n" ] && [ "$b" -gt "$best_b" ]; }; then
-              best="$f.norm"; best_n=$n; best_b=$b
-            fi
-          done
-
-          if [ -z "$best" ] || [ "$best_n" -eq 0 ]; then
-            echo "ERROR: ninguna fuente devolvió una lista M3U válida."
+          if ! head -n 1 canales.m3u | grep -q '^#EXTM3U'; then
+            echo "ERROR: no es una lista M3U."
+            head -n 5 canales.m3u
             exit 1
           fi
 
-          cp "$best" canales.m3u
-          echo "Elegida: $best ($best_n entradas)"
+          n=$(grep -c '^#EXTINF' canales.m3u || true)
+          [ "$n" -gt 0 ] || { echo "ERROR: no hay entradas #EXTINF."; exit 1; }
+
+          echo "Entradas: $n"
+          echo "Bytes   : $(wc -c < canales.m3u)"
+          echo "SHA256  : $(sha256sum canales.m3u | cut -c1-16)"
           {
             echo "### Lista descargada"
-            echo "- Fuente elegida: \`$best\`"
-            echo "- Entradas: $best_n"
+            echo "- Entradas: $n"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
