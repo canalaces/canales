@@ -1,9 +1,16 @@
 name: Actualizar Lista
 
 on:
+  push:
+    branches:
+      - gh-pages
+    paths-ignore:
+      - error.log
+
+  workflow_dispatch:
+
   schedule:
     - cron: "0 11 * * *"
-  workflow_dispatch:
 
 permissions:
   contents: write
@@ -29,11 +36,11 @@ jobs:
           ref: gh-pages
 
       # ------------------------------------------------------------
-      # 1. Descargar como lo hace el navegador (inbrowser.link)
+      # 1. Descargar como el navegador (inbrowser.link)
       # ------------------------------------------------------------
       - name: Descargar como el navegador
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 7
         run: |
           set -Eeuo pipefail
           exec > >(tee -a run.log) 2>&1
@@ -45,7 +52,7 @@ jobs:
           cd "$PW_DIR"
           npm init -y >/dev/null
           npm install --no-audit --no-fund playwright@1.49.1 >/dev/null
-          npx playwright install --with-deps chromium >/dev/null
+          npx playwright install --with-deps chromium >/dev/null 2>&1
 
           cat > fetch.js <<'EOF'
           const { chromium } = require('playwright');
@@ -54,42 +61,70 @@ jobs:
           (async () => {
             const [origin, file, out] = process.argv.slice(2);
             const browser = await chromium.launch();
-            const page = await browser.newPage();
+            const context = await browser.newContext({
+              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+            });
+            const page = await context.newPage();
 
-            // La primera carga instala el service worker y recarga la página
-            await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+            let errorLines = 0;
+            page.on('console', (m) => {
+              if (m.type() === 'error' && errorLines < 10) {
+                errorLines++;
+                console.log('[consola error] ' + m.text().slice(0, 300));
+              }
+            });
 
-            const deadline = Date.now() + 240000;
+            await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => {
+              console.log('goto: ' + String(e).slice(0, 200));
+            });
+
+            const started = Date.now();
+            const deadline = started + 150000;
             let done = false;
+            let attempts = 0;
+            let lastState = '';
+
+            // Solo se escribe en el log cuando cambia el estado
+            const note = (state, msg) => {
+              if (state !== lastState) {
+                lastState = state;
+                console.log(msg);
+              }
+            };
+
             while (Date.now() < deadline && !done) {
+              attempts++;
               try {
                 const r = await page.evaluate(async (path) => {
                   if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return null;
                   const res = await fetch(path, { cache: 'no-store' });
                   const text = await res.text();
-                  const headers = {};
-                  res.headers.forEach((v, k) => { headers[k] = v; });
-                  return { status: res.status, headers, text };
+                  return { status: res.status, text };
                 }, '/' + file);
 
                 if (r && r.status === 200 && r.text.startsWith('#EXTM3U')) {
                   fs.writeFileSync(out, r.text);
-                  console.log('Cabeceras:', JSON.stringify(r.headers));
                   done = true;
                 } else if (r) {
-                  console.log('Respuesta aún no válida, estado ' + r.status);
+                  note('http' + r.status,
+                    'Esperando contenido (estado ' + r.status + '): ' +
+                    r.text.replace(/\s+/g, ' ').slice(0, 200));
+                } else {
+                  note('sw', 'Esperando al service worker...');
                 }
               } catch (e) {
-                // la página puede estar recargándose: se reintenta
+                note('nav', 'Página recargando...');
               }
-              if (!done) await page.waitForTimeout(4000);
+              if (!done) await page.waitForTimeout(3000);
             }
 
             await browser.close();
+
             if (!done) {
-              console.error('No se pudo obtener el archivo desde el navegador.');
+              console.error('No se pudo obtener el archivo desde el navegador tras ' + attempts + ' intentos.');
               process.exit(1);
             }
+            console.log('Obtenido en ' + Math.round((Date.now() - started) / 1000) + ' s (' + attempts + ' intentos).');
           })();
           EOF
 
