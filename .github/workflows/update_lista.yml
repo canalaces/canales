@@ -21,22 +21,96 @@ env:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: gh-pages
 
       # ------------------------------------------------------------
-      # 1. Obtener el registro IPNS más reciente y descargar la lista
+      # 1. Descargar como lo hace el navegador (inbrowser.link)
       # ------------------------------------------------------------
-      - name: Descargar lista
-        timeout-minutes: 12
+      - name: Descargar como el navegador
+        continue-on-error: true
+        timeout-minutes: 8
         run: |
           set -Eeuo pipefail
           exec > >(tee -a run.log) 2>&1
-          echo "=== Descargar lista ==="
+          echo "=== Descargar como el navegador ==="
+          mkdir -p src
+
+          PW_DIR="$RUNNER_TEMP/pw"
+          mkdir -p "$PW_DIR"
+          cd "$PW_DIR"
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright@1.49.1 >/dev/null
+          npx playwright install --with-deps chromium >/dev/null
+
+          cat > fetch.js <<'EOF'
+          const { chromium } = require('playwright');
+          const fs = require('fs');
+
+          (async () => {
+            const [origin, file, out] = process.argv.slice(2);
+            const browser = await chromium.launch();
+            const page = await browser.newPage();
+
+            // La primera carga instala el service worker y recarga la página
+            await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+
+            const deadline = Date.now() + 240000;
+            let done = false;
+            while (Date.now() < deadline && !done) {
+              try {
+                const r = await page.evaluate(async (path) => {
+                  if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return null;
+                  const res = await fetch(path, { cache: 'no-store' });
+                  const text = await res.text();
+                  const headers = {};
+                  res.headers.forEach((v, k) => { headers[k] = v; });
+                  return { status: res.status, headers, text };
+                }, '/' + file);
+
+                if (r && r.status === 200 && r.text.startsWith('#EXTM3U')) {
+                  fs.writeFileSync(out, r.text);
+                  console.log('Cabeceras:', JSON.stringify(r.headers));
+                  done = true;
+                } else if (r) {
+                  console.log('Respuesta aún no válida, estado ' + r.status);
+                }
+              } catch (e) {
+                // la página puede estar recargándose: se reintenta
+              }
+              if (!done) await page.waitForTimeout(4000);
+            }
+
+            await browser.close();
+            if (!done) {
+              console.error('No se pudo obtener el archivo desde el navegador.');
+              process.exit(1);
+            }
+          })();
+          EOF
+
+          cd "$GITHUB_WORKSPACE"
+          node "$PW_DIR/fetch.js" \
+            "https://${IPNS_NAME}.ipns.inbrowser.link" \
+            "$FILE_NAME" \
+            "src/browser.m3u"
+
+          echo "Navegador: $(grep -c '^#EXTINF' src/browser.m3u || true) entradas, $(wc -c < src/browser.m3u) bytes"
+
+      # ------------------------------------------------------------
+      # 2. Descargar con Kubo (respaldo)
+      # ------------------------------------------------------------
+      - name: Descargar con Kubo
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee -a run.log) 2>&1
+          echo "=== Descargar con Kubo ==="
           mkdir -p src rec
 
           KUBO_VERSION="0.43.2"
@@ -60,7 +134,7 @@ jobs:
             sleep 1
           done
 
-          # --- Pedir el registro IPNS por dos vías ---
+          # Registro IPNS por dos vías; se usa el de mayor secuencia
           curl -fsS --max-time 30 \
             -H 'Accept: application/vnd.ipfs.ipns-record' \
             "https://delegated-ipfs.dev/routing/v1/ipns/$IPNS_NAME" \
@@ -69,7 +143,6 @@ jobs:
           timeout 90 ipfs routing get "/ipns/$IPNS_NAME" > rec/dht.rec 2>/dev/null \
             || echo "DHT: sin respuesta"
 
-          # --- Quedarse con el de mayor número de secuencia ---
           best_path=""; best_seq=-1
 
           inspect() {
@@ -77,20 +150,13 @@ jobs:
             if [ ! -s "$file" ]; then echo "$label: sin registro"; return 0; fi
             json=$(ipfs name inspect --enc=json < "$file" 2>/dev/null) \
               || { echo "$label: registro ilegible"; return 0; }
-
             val=$(jq -r '[.. | .Value? | strings][0] // empty' <<< "$json")
             seq=$(jq -r '[.. | .Sequence? | numbers][0] // 0' <<< "$json")
-
-            # Por si el valor viene en base64
             if [ -n "$val" ] && [[ "$val" != /ipfs/* ]]; then
               dec=$(printf '%s' "$val" | base64 -d 2>/dev/null || true)
               [[ "$dec" == /ipfs/* ]] && val=$dec
             fi
-
             echo "$label: secuencia=$seq  valor=$val"
-            if [ -z "$val" ]; then
-              echo "  JSON recibido: $(printf '%s' "$json" | head -c 600)"
-            fi
             if [[ "$val" == /ipfs/* ]] && [ "$seq" -gt "$best_seq" ]; then
               best_seq=$seq; best_path=$val
             fi
@@ -99,44 +165,17 @@ jobs:
           inspect "delegated-ipfs.dev" rec/delegated.rec
           inspect "DHT               " rec/dht.rec
 
-          # Último recurso: resolución normal de Kubo
           if [ -z "$best_path" ]; then
             echo "Usando ipfs name resolve como último recurso"
             best_path=$(ipfs name resolve --nocache --timeout=90s "/ipns/$IPNS_NAME")
           fi
-
           echo "Elegido: $best_path"
 
-          # --- Diagnóstico: comparar las dos versiones ---
-          for c in QmYSafzvNwYbUXhWn32jsBgK2TL3AuQ9VG1LRsmiY17CeR QmciJhNAp5RLMYW7Xkmdm8d8qNaKsmLZphhN6jCTVSRRBg; do
-            ipfs cat --timeout=120s "/ipfs/$c/$FILE_NAME" > "rec/$c.m3u" 2>/dev/null || echo "$c: no descargable"
-            echo "$c: $(grep -c '^#EXTINF' "rec/$c.m3u" 2>/dev/null || true) entradas, $(wc -c < "rec/$c.m3u" 2>/dev/null || true) bytes"
-          done
-          diff <(tr -d '\r' < rec/QmYSafzvNwYbUXhWn32jsBgK2TL3AuQ9VG1LRsmiY17CeR.m3u) \
-               <(tr -d '\r' < rec/QmciJhNAp5RLMYW7Xkmdm8d8qNaKsmLZphhN6jCTVSRRBg.m3u) | head -n 40 || true
-
-          # --- Descargar el contenido ---
-          ok=false
-          for attempt in 1 2; do
-            echo "Descargando, intento $attempt..."
-            if ipfs cat --timeout=240s "$best_path/$FILE_NAME" > src/kubo.m3u; then
-              ok=true
-              break
-            fi
-          done
-
-          if [ "$ok" != true ]; then
-            echo "ERROR: no se pudo descargar el contenido."
-            echo "--- daemon.log (final) ---"
-            tail -n 30 "$RUNNER_TEMP/daemon.log" || true
-            exit 1
-          fi
-
-          echo "Descargado: $(wc -c < src/kubo.m3u) bytes"
-          echo "- Registro IPNS elegido: \`$best_path\` (secuencia $best_seq)" >> "$GITHUB_STEP_SUMMARY"
+          ipfs cat --timeout=240s "$best_path/$FILE_NAME" > src/kubo.m3u
+          echo "Kubo: $(grep -c '^#EXTINF' src/kubo.m3u || true) entradas, $(wc -c < src/kubo.m3u) bytes"
 
       # ------------------------------------------------------------
-      # 2. Validar la lista descargada
+      # 3. Elegir fuente y validar
       # ------------------------------------------------------------
       - name: Validar lista
         run: |
@@ -154,25 +193,48 @@ jobs:
               }'
           }
 
-          [ -s src/kubo.m3u ] || { echo "ERROR: archivo vacío."; exit 1; }
-          norm src/kubo.m3u > canales.m3u
+          valid() {
+            [ -s "$1" ] && head -n 1 "$1" | tr -d '\r' | grep -q '^#EXTM3U' \
+              && [ "$(grep -c '^#EXTINF' "$1" || true)" -gt 0 ]
+          }
 
-          if ! head -n 1 canales.m3u | grep -q '^#EXTM3U'; then
-            echo "ERROR: no es una lista M3U."
-            head -n 5 canales.m3u
+          for f in src/browser.m3u src/kubo.m3u; do
+            if [ -s "$f" ]; then
+              echo "$f: $(grep -c '^#EXTINF' "$f" || true) entradas, $(wc -c < "$f") bytes"
+            else
+              echo "$f: no disponible"
+            fi
+          done
+
+          if valid src/browser.m3u; then
+            SRC=src/browser.m3u
+          elif valid src/kubo.m3u; then
+            SRC=src/kubo.m3u
+          else
+            echo "ERROR: ninguna fuente devolvió una lista M3U válida."
             exit 1
           fi
 
-          n=$(grep -c '^#EXTINF' canales.m3u || true)
-          [ "$n" -gt 0 ] || { echo "ERROR: no hay entradas #EXTINF."; exit 1; }
+          if [ -s src/browser.m3u ] && [ -s src/kubo.m3u ] \
+             && ! cmp -s <(norm src/browser.m3u) <(norm src/kubo.m3u); then
+            echo "AVISO: navegador y Kubo no coinciden. Diferencias (primeras líneas):"
+            diff <(norm src/kubo.m3u) <(norm src/browser.m3u) | head -n 20 || true
+          fi
 
+          norm "$SRC" > canales.m3u
+          n=$(grep -c '^#EXTINF' canales.m3u || true)
+
+          echo "Fuente usada: $SRC"
           echo "Entradas: $n"
           echo "Bytes   : $(wc -c < canales.m3u)"
           echo "SHA256  : $(sha256sum canales.m3u | cut -c1-16)"
-          echo "- Entradas: $n" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "- Fuente usada: \`$SRC\`"
+            echo "- Entradas: $n"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 3. Comparar con Rentry y actualizar solo si hay cambios
+      # 4. Comparar con Rentry y actualizar solo si hay cambios
       # ------------------------------------------------------------
       - name: Sincronizar con Rentry
         env:
@@ -248,7 +310,7 @@ jobs:
           exit 1
 
       # ------------------------------------------------------------
-      # 4. Si algo falla, guardar error.log en el repo
+      # 5. Si algo falla, guardar error.log en el repo
       # ------------------------------------------------------------
       - name: Guardar error.log
         if: failure()
