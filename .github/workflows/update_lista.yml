@@ -28,7 +28,7 @@ env:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v5
@@ -36,116 +36,14 @@ jobs:
           ref: gh-pages
 
       # ------------------------------------------------------------
-      # 1. Descargar como el navegador (inbrowser.link)
+      # 1. Obtener el registro IPNS más reciente y descargar la lista
       # ------------------------------------------------------------
-      - name: Descargar como el navegador
-        continue-on-error: true
-        timeout-minutes: 7
+      - name: Descargar lista
+        timeout-minutes: 12
         run: |
           set -Eeuo pipefail
           exec > >(tee -a run.log) 2>&1
-          echo "=== Descargar como el navegador ==="
-          mkdir -p src
-
-          PW_DIR="$RUNNER_TEMP/pw"
-          mkdir -p "$PW_DIR"
-          cd "$PW_DIR"
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund playwright@1.49.1 >/dev/null
-          npx playwright install --with-deps chromium >/dev/null 2>&1
-
-          cat > fetch.js <<'EOF'
-          const { chromium } = require('playwright');
-          const fs = require('fs');
-
-          (async () => {
-            const [origin, file, out] = process.argv.slice(2);
-            const browser = await chromium.launch();
-            const context = await browser.newContext({
-              userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-            });
-            const page = await context.newPage();
-
-            let errorLines = 0;
-            page.on('console', (m) => {
-              if (m.type() === 'error' && errorLines < 10) {
-                errorLines++;
-                console.log('[consola error] ' + m.text().slice(0, 300));
-              }
-            });
-
-            await page.goto(origin + '/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => {
-              console.log('goto: ' + String(e).slice(0, 200));
-            });
-
-            const started = Date.now();
-            const deadline = started + 150000;
-            let done = false;
-            let attempts = 0;
-            let lastState = '';
-
-            // Solo se escribe en el log cuando cambia el estado
-            const note = (state, msg) => {
-              if (state !== lastState) {
-                lastState = state;
-                console.log(msg);
-              }
-            };
-
-            while (Date.now() < deadline && !done) {
-              attempts++;
-              try {
-                const r = await page.evaluate(async (path) => {
-                  if (!navigator.serviceWorker || !navigator.serviceWorker.controller) return null;
-                  const res = await fetch(path, { cache: 'no-store' });
-                  const text = await res.text();
-                  return { status: res.status, text };
-                }, '/' + file);
-
-                if (r && r.status === 200 && r.text.startsWith('#EXTM3U')) {
-                  fs.writeFileSync(out, r.text);
-                  done = true;
-                } else if (r) {
-                  note('http' + r.status,
-                    'Esperando contenido (estado ' + r.status + '): ' +
-                    r.text.replace(/\s+/g, ' ').slice(0, 200));
-                } else {
-                  note('sw', 'Esperando al service worker...');
-                }
-              } catch (e) {
-                note('nav', 'Página recargando...');
-              }
-              if (!done) await page.waitForTimeout(3000);
-            }
-
-            await browser.close();
-
-            if (!done) {
-              console.error('No se pudo obtener el archivo desde el navegador tras ' + attempts + ' intentos.');
-              process.exit(1);
-            }
-            console.log('Obtenido en ' + Math.round((Date.now() - started) / 1000) + ' s (' + attempts + ' intentos).');
-          })();
-          EOF
-
-          cd "$GITHUB_WORKSPACE"
-          node "$PW_DIR/fetch.js" \
-            "https://${IPNS_NAME}.ipns.inbrowser.link" \
-            "$FILE_NAME" \
-            "src/browser.m3u"
-
-          echo "Navegador: $(grep -c '^#EXTINF' src/browser.m3u || true) entradas, $(wc -c < src/browser.m3u) bytes"
-
-      # ------------------------------------------------------------
-      # 2. Descargar con Kubo (respaldo)
-      # ------------------------------------------------------------
-      - name: Descargar con Kubo
-        continue-on-error: true
-        timeout-minutes: 10
-        run: |
-          set -Eeuo pipefail
-          exec > >(tee -a run.log) 2>&1
-          echo "=== Descargar con Kubo ==="
+          echo "=== Descargar lista ==="
           mkdir -p src rec
 
           KUBO_VERSION="0.43.2"
@@ -207,10 +105,11 @@ jobs:
           echo "Elegido: $best_path"
 
           ipfs cat --timeout=240s "$best_path/$FILE_NAME" > src/kubo.m3u
-          echo "Kubo: $(grep -c '^#EXTINF' src/kubo.m3u || true) entradas, $(wc -c < src/kubo.m3u) bytes"
+          echo "Descargado: $(wc -c < src/kubo.m3u) bytes"
+          echo "- Registro IPNS: \`$best_path\` (secuencia $best_seq)" >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 3. Elegir fuente y validar
+      # 2. Validar la lista descargada
       # ------------------------------------------------------------
       - name: Validar lista
         run: |
@@ -228,48 +127,25 @@ jobs:
               }'
           }
 
-          valid() {
-            [ -s "$1" ] && head -n 1 "$1" | tr -d '\r' | grep -q '^#EXTM3U' \
-              && [ "$(grep -c '^#EXTINF' "$1" || true)" -gt 0 ]
-          }
+          [ -s src/kubo.m3u ] || { echo "ERROR: archivo vacío."; exit 1; }
+          norm src/kubo.m3u > canales.m3u
 
-          for f in src/browser.m3u src/kubo.m3u; do
-            if [ -s "$f" ]; then
-              echo "$f: $(grep -c '^#EXTINF' "$f" || true) entradas, $(wc -c < "$f") bytes"
-            else
-              echo "$f: no disponible"
-            fi
-          done
-
-          if valid src/browser.m3u; then
-            SRC=src/browser.m3u
-          elif valid src/kubo.m3u; then
-            SRC=src/kubo.m3u
-          else
-            echo "ERROR: ninguna fuente devolvió una lista M3U válida."
+          if ! head -n 1 canales.m3u | grep -q '^#EXTM3U'; then
+            echo "ERROR: no es una lista M3U."
+            head -n 5 canales.m3u
             exit 1
           fi
 
-          if [ -s src/browser.m3u ] && [ -s src/kubo.m3u ] \
-             && ! cmp -s <(norm src/browser.m3u) <(norm src/kubo.m3u); then
-            echo "AVISO: navegador y Kubo no coinciden. Diferencias (primeras líneas):"
-            diff <(norm src/kubo.m3u) <(norm src/browser.m3u) | head -n 20 || true
-          fi
-
-          norm "$SRC" > canales.m3u
           n=$(grep -c '^#EXTINF' canales.m3u || true)
+          [ "$n" -gt 0 ] || { echo "ERROR: no hay entradas #EXTINF."; exit 1; }
 
-          echo "Fuente usada: $SRC"
           echo "Entradas: $n"
           echo "Bytes   : $(wc -c < canales.m3u)"
           echo "SHA256  : $(sha256sum canales.m3u | cut -c1-16)"
-          {
-            echo "- Fuente usada: \`$SRC\`"
-            echo "- Entradas: $n"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "- Entradas: $n" >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 4. Comparar con Rentry y actualizar solo si hay cambios
+      # 3. Comparar con Rentry y actualizar solo si hay cambios
       # ------------------------------------------------------------
       - name: Sincronizar con Rentry
         env:
@@ -345,7 +221,7 @@ jobs:
           exit 1
 
       # ------------------------------------------------------------
-      # 5. Si algo falla, guardar error.log en el repo
+      # 4. Si algo falla, guardar error.log en el repo
       # ------------------------------------------------------------
       - name: Guardar error.log
         if: failure()
