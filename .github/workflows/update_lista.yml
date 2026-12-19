@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
   schedule:
-    - cron: "0 07 * * *"
+    - cron: "0 11 * * *"
 
 permissions:
   contents: write
@@ -177,9 +177,14 @@ jobs:
           if not entries:
               sys.exit("ERROR: ningún canal válido en el JSON.")
 
+          counts = {}
+          for e in entries:
+              counts[e["group"]] = counts.get(e["group"], 0) + 1
+
           print("JSON generado:", data.get("generated"), "| declarados:", data.get("count"),
                 "| válidos:", len(entries), "| descartados:", skipped)
           print("VPS:", data.get("vps_updated"))
+          print("Canales por grupo:", ", ".join("%s=%d" % kv for kv in counts.items()))
 
           lines = [HEADER, "#EXTVLCOPT:network-caching=1000", ""]
           for group, logo in GROUP_LOGOS.items():
@@ -187,11 +192,16 @@ jobs:
           lines.append("")
 
           for e in entries:
-              lines.append('#EXTINF:-1 tvg-id="%s" tvg-logo="%s" group-title="%s",%s'
-                           % (e["tvg"], e["logo"], e["group"], e["title"]))
+              attrs = []
+              if e["tvg"]:
+                  attrs.append('tvg-id="%s"' % e["tvg"])
+              if e["logo"]:
+                  attrs.append('tvg-logo="%s"' % e["logo"])
+              attrs.append('group-title="%s"' % e["group"])
+              lines.append("#EXTINF:-1 %s,%s" % (" ".join(attrs), e["title"]))
               lines.append("acestream://" + e["hash"])
 
-          missing = sorted({e["group"] for e in entries} - set(GROUP_LOGOS))
+          missing = sorted(set(counts) - set(GROUP_LOGOS))
           if missing:
               print("AVISO: grupos sin group-logo definido:", ", ".join(missing))
 
@@ -295,7 +305,20 @@ jobs:
           exit 1
 
       # ------------------------------------------------------------
-      # 4. Si algo falla, guardar error.log en el repo
+      # 4. Guardar el JSON y el M3U exactos de esta ejecución
+      # ------------------------------------------------------------
+      - name: Guardar JSON y lista de esta ejecución
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lista-${{ github.run_number }}
+          path: |
+            src/hashes.json
+            canales.m3u
+          if-no-files-found: ignore
+
+      # ------------------------------------------------------------
+      # 5. Si algo falla, guardar error.log en el repo
       # ------------------------------------------------------------
       - name: Guardar error.log
         if: failure()
