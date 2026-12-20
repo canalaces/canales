@@ -1,8 +1,10 @@
 ==========================================
 ERROR EN ACTUALIZACIÓN DE LISTA
+Fecha UTC: 2026-12-20 16:01:39
+Run: https://github.com/canalaces/canales/actions/runs/50647282880
 ==========================================
-Fecha UTC: 2026-12-17 21:53:21
-Workflow: Actualizar Lista
-Run ID: 50166376894
-Commit: 36e8a9ac3ab0806f0ccf8e0dbcb2249357a6a152
-==========================================
+=== Descargar hashes.json ===
+delegated-ipfs.dev: secuencia=4387  valor=/ipfs/QmdMrKqx4sJ16646yZrB5XPANUf8ZstXxE9XSiC6J6n1h7
+DHT               : secuencia=4388  valor=/ipfs/QmTZCKxzNHywRuHchV2u26JpcjaYbs7hj9tZ8MBisDfUR1
+Elegido: /ipfs/QmTZCKxzNHywRuHchV2u26JpcjaYbs7hj9tZ8MBisDfUR1
+Error: context deadline exceeded
