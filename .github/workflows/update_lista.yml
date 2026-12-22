@@ -22,6 +22,7 @@ concurrency:
 env:
   IPNS_NAME: k51qzi5uqu5dh5qej4b9wlcr5i6vhc7rcfkekhrxqek5c9lk6gdaiik820fecs
   JSON_FILE: hashes.json
+  SPORTTV_FILE: sporttv.m3u
   RENTRY_BASE: https://rentry.co
   RENTRY_PAGE: gd3kg
 
@@ -112,7 +113,7 @@ jobs:
           echo "- Registro IPNS: \`$best_path\` (secuencia $best_seq)" >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------
-      # 2. Construir el .m3u a partir del JSON
+      # 2. Construir el .m3u: canales del JSON + canales de sporttv.m3u
       # ------------------------------------------------------------
       - name: Construir lista M3U
         run: |
@@ -120,12 +121,16 @@ jobs:
           exec > >(tee -a run.log) 2>&1
           echo "=== Construir lista M3U ==="
 
-          python3 - src/hashes.json canales.m3u <<'PY'
+          python3 - src/hashes.json "$SPORTTV_FILE" canales.m3u <<'PY'
           import json
+          import os
           import re
           import sys
 
-          src, out = sys.argv[1], sys.argv[2]
+          src, tokyo, out = sys.argv[1], sys.argv[2], sys.argv[3]
+
+          # True: "M. LaLiga (sport)" pasa a "M. LaLiga"
+          QUITAR_SUFIJO = False
 
           HEADER = ('#EXTM3U url-tvg="https://raw.githubusercontent.com/davidmuma/EPG_dobleM/refs/heads/master/guiatv.xml,'
                     'https://epgshare01.online/epgshare01/epg_ripper_NL1.xml.gz,'
@@ -146,11 +151,83 @@ jobs:
               "TDT": "https://i.ibb.co/j9xn42jB/logo-tdt.png",
           }
 
+          # Canales de sporttv.m3u que se añaden siempre
+          EXTRA_PATTERNS = [
+              r"^M\.\s*LaLiga\b",
+              r"^M\.\s*Liga de Campeones\b",
+              r"^DAZN\s+LaLiga\b",
+              r"^M\.\s*Deportes\b",
+              r"^M\.\s*Golf\b",
+          ]
+
+          # Datos de respaldo (tvg-id, logo, grupo) por si el JSON no trae ese canal
+          FALLBACK = {
+              "m+ laliga": ("M+ LaLiga HD", "https://i.ibb.co/yfV1Q8n/liga.png", "LA LIGA"),
+              "m+ laliga 2": ("M+ LaLiga 2 HD", "https://i.ibb.co/Tc97zSb/liga2.png", "LA LIGA"),
+              "m+ laliga 3": ("M+ LaLiga 3 HD", "https://i.ibb.co/BZF0xG9/liga3.png", "LA LIGA"),
+              "m+ laliga 4": ("M+ LaLiga 4", "https://raw.githubusercontent.com/tv-logo/tvlogos/refs/heads/main/countries/spain/laliga-tv-4-por-movistar-plus-es.png", "LA LIGA"),
+              "dazn laliga": ("DAZN LaLiga HD", "https://raw.githubusercontent.com/tv-logo/tvlogos/refs/heads/main/countries/spain/dazn-laliga-es.png", "LA LIGA"),
+              "m+ liga de campeones": ("M+ Liga de Campeones HD", "https://raw.githubusercontent.com/davidmuma/picons_dobleM/master/icon/M%2B%20Liga%20de%20Campeones.png", "LIGA DE CAMPEONES"),
+              "m+ liga de campeones 2": ("M+ Liga de Campeones 2 HD", "https://raw.githubusercontent.com/davidmuma/picons_dobleM/master/icon/M%2B%20Liga%20de%20Campeones%202.png", "LIGA DE CAMPEONES"),
+              "m+ liga de campeones 3": ("M+ Liga de Campeones 3 HD", "https://raw.githubusercontent.com/davidmuma/picons_dobleM/master/icon/M%2B%20Liga%20de%20Campeones%203.png", "LIGA DE CAMPEONES"),
+              "m+ liga de campeones 4": ("M+ Liga de Campeones HD", "https://raw.githubusercontent.com/davidmuma/picons_dobleM/master/icon/M%2B%20Liga%20de%20Campeones.png", "LIGA DE CAMPEONES"),
+              "m+ deportes": ("M+ Deportes HD", "https://i.ibb.co/CV4CLjz/deportes.png", "MOVISTAR DEPORTES"),
+              "m+ deportes 2": ("M+ Deportes 2 HD", "https://i.ibb.co/q95fBKV/deportes2.png", "MOVISTAR DEPORTES"),
+              "m+ deportes 3": ("M+ Deportes 3", "https://i.ibb.co/jDg5qWD/deportes3.png", "MOVISTAR DEPORTES"),
+              "m+ deportes 4": ("M+ Deportes 4", "https://i.ibb.co/WDN9NN9/deportes4.png", "MOVISTAR DEPORTES"),
+              "m+ deportes 5": ("M+ Deportes 5", "https://raw.githubusercontent.com/tv-logo/tvlogos/refs/heads/main/countries/spain/deportes-5-por-movistar-plus-es.png", "MOVISTAR DEPORTES"),
+              "m+ deportes 6": ("M+ Deportes 6", "https://www.movistarplus.es/recorte/n/caratula5/M2114916V1621463", "MOVISTAR DEPORTES"),
+              "m+ golf": ("M+ Golf HD", "https://www.vhv.rs/dpng/d/424-4244985_file-movistar-golf-svg-logo-movistar-golf-hd.png", "MOVISTAR DEPORTES"),
+          }
+
 
           def clean(value):
               return re.sub(r"\s+", " ", str(value or "")).replace('"', "'").strip()
 
 
+          def key_json(title):
+              # "M+ LaLiga 720p *" -> "m+ laliga"
+              t = re.sub(r"\s+\d{3,4}p\b.*$", "", title)
+              t = re.sub(r"[\s*]+$", "", t)
+              t = re.sub(r"\s+HD$", "", t, flags=re.I)
+              return t.strip().lower()
+
+
+          def key_tokyo(name):
+              # "M. LaLiga 2 (sport)" -> "m+ laliga 2"
+              t = re.sub(r"\s*\([^)]*\)\s*$", "", name)
+              t = re.sub(r"^M\.\s*", "M+ ", t)
+              t = re.sub(r"\s+HD$", "", t, flags=re.I)
+              return t.strip().lower()
+
+
+          def default_group(key):
+              if key.startswith("m+ liga de campeones"):
+                  return "LIGA DE CAMPEONES"
+              if key.startswith(("m+ deportes", "m+ golf")):
+                  return "MOVISTAR DEPORTES"
+              return "LA LIGA"
+
+
+          def read_m3u(path):
+              with open(path, encoding="utf-8", errors="replace") as f:
+                  lines = [l.strip() for l in f.read().replace("\r", "").split("\n")]
+              items = []
+              for i, l in enumerate(lines):
+                  if not l.startswith("#EXTINF"):
+                      continue
+                  name = l.split(",", 1)[1].strip() if "," in l else ""
+                  for nxt in lines[i + 1:i + 4]:
+                      m = re.search(r"acestream://([0-9a-fA-F]{40})", nxt)
+                      if m:
+                          items.append((name, m.group(1).lower()))
+                          break
+                      if nxt.startswith("#EXTINF"):
+                          break
+              return items
+
+
+          # ---------- Canales del JSON ----------
           with open(src, encoding="utf-8") as f:
               data = json.load(f)
 
@@ -177,21 +254,81 @@ jobs:
           if not entries:
               sys.exit("ERROR: ningún canal válido en el JSON.")
 
-          counts = {}
-          for e in entries:
-              counts[e["group"]] = counts.get(e["group"], 0) + 1
-
           print("JSON generado:", data.get("generated"), "| declarados:", data.get("count"),
                 "| válidos:", len(entries), "| descartados:", skipped)
           print("VPS:", data.get("vps_updated"))
+
+          # Datos (tvg-id, logo, grupo) de los canales del JSON, por nombre base
+          meta = {}
+          for e in entries:
+              k = key_json(e["title"])
+              if k not in meta or (not meta[k][1] and e["logo"]):
+                  meta[k] = (e["tvg"], e["logo"], e["group"])
+
+          # ---------- Canales extra de sporttv.m3u ----------
+          if not os.path.isfile(tokyo):
+              sys.exit("ERROR: no existe %s en el repositorio." % tokyo)
+
+          extras, dups, origen_count = [], 0, {"JSON": 0, "tabla fija": 0, "solo grupo": 0}
+          for name, h in read_m3u(tokyo):
+              if not any(re.match(p, name, re.I) for p in EXTRA_PATTERNS):
+                  continue
+              if h in seen:
+                  dups += 1
+                  continue
+              seen.add(h)
+
+              key = key_tokyo(name)
+              if key in meta:
+                  tvg, logo, group = meta[key]
+                  origen = "JSON"
+              elif key in FALLBACK:
+                  tvg, logo, group = FALLBACK[key]
+                  origen = "tabla fija"
+              else:
+                  tvg, logo, group = "", "", default_group(key)
+                  origen = "solo grupo"
+              origen_count[origen] += 1
+
+              title = clean(name)
+              if QUITAR_SUFIJO:
+                  title = re.sub(r"\s*\([^)]*\)\s*$", "", title)
+
+              extras.append({"hash": h, "title": title, "tvg": tvg, "logo": logo,
+                             "group": group, "key": key, "origen": origen})
+
+          if not extras:
+              sys.exit("ERROR: no se encontró ningún canal extra en %s; no se genera la lista." % tokyo)
+
+          extras.sort(key=lambda e: e["key"])
+          print("Canales extra de %s: %d añadidos (datos del JSON=%d, tabla fija=%d, solo grupo=%d), repetidos=%d"
+                % (tokyo, len(extras), origen_count["JSON"], origen_count["tabla fija"],
+                   origen_count["solo grupo"], dups))
+          for e in extras:
+              print("  + %-34s [%s] -> %s" % (e["title"], e["origen"], e["group"]))
+
+          # ---------- Orden final: cada extra va al final de su grupo ----------
+          group_order = list(dict.fromkeys(e["group"] for e in entries))
+          final = []
+          for g in group_order:
+              final += [e for e in entries if e["group"] == g]
+              final += [e for e in extras if e["group"] == g]
+          for g in dict.fromkeys(e["group"] for e in extras):
+              if g not in group_order:
+                  final += [e for e in extras if e["group"] == g]
+
+          counts = {}
+          for e in final:
+              counts[e["group"]] = counts.get(e["group"], 0) + 1
           print("Canales por grupo:", ", ".join("%s=%d" % kv for kv in counts.items()))
 
+          # ---------- Escribir el M3U ----------
           lines = [HEADER, "#EXTVLCOPT:network-caching=1000", ""]
           for group, logo in GROUP_LOGOS.items():
               lines.append('#EXTGRP: group-title="%s" group-logo="%s"' % (group, logo))
           lines.append("")
 
-          for e in entries:
+          for e in final:
               attrs = []
               if e["tvg"]:
                   attrs.append('tvg-id="%s"' % e["tvg"])
@@ -305,15 +442,16 @@ jobs:
           exit 1
 
       # ------------------------------------------------------------
-      # 4. Guardar el JSON y el M3U exactos de esta ejecución
+      # 4. Guardar los archivos exactos de esta ejecución
       # ------------------------------------------------------------
-      - name: Guardar JSON y lista de esta ejecución
+      - name: Guardar JSON y listas de esta ejecución
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: lista-${{ github.run_number }}
           path: |
             src/hashes.json
+            sporttv.m3u
             canales.m3u
           if-no-files-found: ignore
 
