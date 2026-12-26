@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IPNS_NAME: k51qzi5uqu5dh5qej4b9wlcr5i6vhc7rcfkekhrxqek5c9lk6gdaiik820fecs
+  IPNS_NAME: k51qzi5uqu5di462t7j4vu4akwfhvtjhy88qbupktvoacqfqe9uforjvhyi4wr
   JSON_FILE: hashes.json
   SPORTTV_FILE: sporttv.m3u
   RENTRY_BASE: https://rentry.co
